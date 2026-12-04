@@ -103,12 +103,12 @@ Flight = traffic.core.Flight
 
 ```{ojs}
 //| echo: false
-leafletStyles = htl.html`<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">`
+maplibreStyles = htl.html`<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css">`
 ```
 
 ```{ojs}
 //| echo: false
-L = require("leaflet@1.9.4")
+maplibregl = require("maplibre-gl@5")
 ```
 
 ```{ojs}
@@ -123,18 +123,34 @@ The same data can be represented geographically or as time series for individual
 //| echo: false
 {
   const container = yield htl.html`<div style="height: 400px;">`;
-  const map = L.map(container, { scrollWheelZoom: false });
-  const layer = L.geoJSON(
-    qantas747.resample(d3.timeSecond.every(5)).feature()
-  ).addTo(map);
-  map.fitBounds(layer.getBounds(), { maxZoom: 7 });
-  L.tileLayer(
-    "https://{s}.basemaps.cartocdn.com/rastertiles/voyager_labels_under/{z}/{x}/{y}.png",
-    {
-      attribution:
-        "© <a href=https://www.openstreetmap.org/copyright>OpenStreetMap</a> contributors"
-    }
-  ).addTo(map);
+  maplibreStyles;
+  const feature = qantas747.resample(d3.timeSecond.every(5)).feature();
+  const coords = feature.geometry.type === "MultiLineString"
+    ? feature.geometry.coordinates.flat()
+    : feature.geometry.coordinates;
+  const bounds = coords.reduce(
+    (b, c) => b.extend(c),
+    new maplibregl.LngLatBounds(coords[0], coords[0])
+  );
+  const map = new maplibregl.Map({
+    container,
+    style: "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
+    bounds,
+    fitBoundsOptions: { padding: 30, maxZoom: 7 },
+    scrollZoom: false,
+    attributionControl: { compact: true }
+  });
+  map.addControl(new maplibregl.NavigationControl({ showCompass: false }));
+  map.on("load", () => {
+    map.addSource("trajectory", { type: "geojson", data: feature });
+    map.addLayer({
+      id: "trajectory",
+      type: "line",
+      source: "trajectory",
+      paint: { "line-color": "#3388ff", "line-width": 3 }
+    });
+  });
+  invalidation.then(() => map.remove());
 }
 ```
 

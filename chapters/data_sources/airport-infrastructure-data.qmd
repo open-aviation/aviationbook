@@ -72,7 +72,7 @@ input[placeholder="Search airport name, code or city"]::placeholder {
 ```{ojs}
 //| echo: false
 //| code-copy: false
-airportDataStyles = htl.html`<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">`
+airportDataStyles = htl.html`<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css">`
 ```
 
 ## Airport identifiers
@@ -470,12 +470,12 @@ Inputs.table(geojsonSummary, {
 })
 ```
 
-Such objects can then easily be added to [Leaflet](https://leafletjs.com/) interactive widgets:
+Such objects can then easily be added to [MapLibre](https://maplibre.org/) interactive maps:
 
 ```{ojs}
 //| echo: false
 //| code-copy: false
-L = require("leaflet@1.9.4")
+maplibregl = require("maplibre-gl@5")
 ```
 
 ```{ojs}
@@ -483,70 +483,107 @@ L = require("leaflet@1.9.4")
 //| code-copy: false
 {
   const div = htl.html`<div style="height: 520px; border-radius: .6rem; overflow: hidden; border: 1px solid var(--bs-border-color, #d0d7de);"></div>`;
+  airportDataStyles;
   const fallbackCenter = selectedAirport
-    ? [selectedAirport.latitude, selectedAirport.longitude]
-    : [49.0097, 2.5479];
-  const map = L.map(div, { scrollWheelZoom: false }).setView(fallbackCenter, 13);
-  map.createPane("airportFeatures");
-  map.getPane("airportFeatures").style.zIndex = 450;
-  map.createPane("airportRunways");
-  map.getPane("airportRunways").style.zIndex = 650;
+    ? [selectedAirport.longitude, selectedAirport.latitude]
+    : [2.5479, 49.0097];
 
-  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    maxZoom: 19,
-    attribution: "&copy; OpenStreetMap contributors"
-  }).addTo(map);
+  // Bounding box of every coordinate in the airport features
+  const bounds = new maplibregl.LngLatBounds();
+  const extend = (c) => typeof c[0] === "number" ? bounds.extend(c) : c.forEach(extend);
+  for (const feature of airportGeoJSON.features) extend(feature.geometry.coordinates);
 
-  const style = (feature) => {
-    const layer = feature.properties.aeroway;
-    const color = aerowayColor(layer);
-    if (layer === "runway") return { color, weight: 5, fillColor: color, fillOpacity: .35 };
-    if (layer === "taxiway") return { color, weight: 2.2, fillColor: color, fillOpacity: .25 };
-    if (layer === "apron") return { color, weight: 1, fillColor: color, fillOpacity: .25 };
-    if (layer === "terminal") return { color, weight: 1, fillColor: color, fillOpacity: .55 };
-    if (layer === "parking_position") return { color, weight: 1.5, fillColor: color, fillOpacity: .8 };
-    return { color, weight: 1, fillColor: color, fillOpacity: .15 };
-  };
+  const map = new maplibregl.Map({
+    container: div,
+    style: "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
+    center: fallbackCenter,
+    zoom: 13,
+    scrollZoom: false,
+    attributionControl: { compact: true }
+  });
+  map.addControl(new maplibregl.NavigationControl({ showCompass: false }));
+  if (!bounds.isEmpty()) map.fitBounds(bounds, { padding: 30, animate: false });
+
+  const aeroway = ["get", "aeroway"];
+  const color = ["match", aeroway, ...Array.from(aerowayColors).flat(), "#9CA3AF"];
+  const isRunway = ["==", aeroway, "runway"];
+  const isPolygon = ["in", ["geometry-type"], ["literal", ["Polygon", "MultiPolygon"]]];
+  const isLine = ["in", ["geometry-type"], ["literal", ["LineString", "MultiLineString"]]];
+  const isPoint = ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]];
+
+  map.on("load", () => {
+    map.addSource("airport", { type: "geojson", data: airportGeoJSON });
+    map.addLayer({
+      id: "airport-fill",
+      type: "fill",
+      source: "airport",
+      filter: isPolygon,
+      paint: {
+        "fill-color": color,
+        "fill-opacity": ["match", aeroway,
+          "runway", .35, "terminal", .55, "parking_position", .8, "taxiway", .25, "apron", .25, .15]
+      }
+    });
+    map.addLayer({
+      id: "airport-line",
+      type: "line",
+      source: "airport",
+      filter: ["all", ["any", isLine, isPolygon], ["!", isRunway]],
+      paint: {
+        "line-color": color,
+        "line-width": ["match", aeroway, "taxiway", 2.2, "parking_position", 1.5, 1]
+      }
+    });
+    map.addLayer({
+      id: "airport-runway",
+      type: "line",
+      source: "airport",
+      filter: ["all", ["any", isLine, isPolygon], isRunway],
+      paint: { "line-color": color, "line-width": 5 }
+    });
+    map.addLayer({
+      id: "airport-point",
+      type: "circle",
+      source: "airport",
+      filter: isPoint,
+      paint: {
+        "circle-color": color,
+        "circle-radius": ["case", isRunway, 2.5, 1.5],
+        "circle-opacity": .8
+      }
+    });
+
+    const layers = ["airport-runway", "airport-point", "airport-line", "airport-fill"];
+    map.on("click", (event) => {
+      const [feature] = map.queryRenderedFeatures(event.point, { layers });
+      if (!feature) return;
+      const props = feature.properties;
+      new maplibregl.Popup()
+        .setLngLat(event.lngLat)
+        .setDOMContent(htl.html`<div><strong>${props.name ?? props.ref ?? feature.id ?? "OSM feature"}</strong><br>${props.aeroway ?? props.building ?? "OSM feature"}</div>`)
+        .addTo(map);
+    });
+    for (const layer of layers) {
+      map.on("mouseenter", layer, () => (map.getCanvas().style.cursor = "pointer"));
+      map.on("mouseleave", layer, () => (map.getCanvas().style.cursor = ""));
+    }
+  });
 
   if (selectedAirport) {
-    L.marker(fallbackCenter)
-      .bindPopup(`<strong>${selectedAirportLabel}</strong><br>OurAirports reference point`)
+    new maplibregl.Marker()
+      .setLngLat(fallbackCenter)
+      .setPopup(new maplibregl.Popup().setDOMContent(
+        htl.html`<div><strong>${selectedAirportLabel}</strong><br>OurAirports reference point</div>`
+      ))
       .addTo(map);
   }
 
-  const bindPopup = (feature, layer) => {
-    const props = feature.properties;
-    layer.bindPopup(`<strong>${props.name ?? props.ref ?? feature.id}</strong><br>${props.aeroway ?? props.building ?? "OSM feature"}`);
-  };
-
-  const nonRunwayLayer = L.geoJSON(airportGeoJSON, {
-    filter: (feature) => feature.properties.aeroway !== "runway",
-    pane: "airportFeatures",
-    style,
-    pointToLayer: (feature, latlng) => L.circleMarker(latlng, { radius: 1, pane: "airportFeatures", ...style(feature) }),
-    onEachFeature: bindPopup
-  }).addTo(map);
-
-  const runwayLayer = L.geoJSON(airportGeoJSON, {
-    filter: (feature) => feature.properties.aeroway === "runway",
-    pane: "airportRunways",
-    style,
-    pointToLayer: (feature, latlng) => L.circleMarker(latlng, { radius: 2.5, pane: "airportRunways", ...style(feature) }),
-    onEachFeature: bindPopup
-  }).addTo(map);
-
-  const airportLayers = L.featureGroup([nonRunwayLayer, runwayLayer]);
-  const bounds = airportLayers.getBounds();
-  if (bounds.isValid()) map.fitBounds(bounds.pad(.08));
-  runwayLayer.eachLayer((layer) => layer.bringToFront?.());
-
+  // The container is not yet in the page when the map is created
   setTimeout(() => {
-    map.invalidateSize();
-    const updatedBounds = airportLayers.getBounds();
-    if (updatedBounds.isValid()) map.fitBounds(updatedBounds.pad(.08));
-    else map.setView(fallbackCenter, 13);
-    runwayLayer.eachLayer((layer) => layer.bringToFront?.());
+    map.resize();
+    if (!bounds.isEmpty()) map.fitBounds(bounds, { padding: 30, animate: false });
   }, 100);
+  invalidation.then(() => map.remove());
 
   div.value = map;
   return div;

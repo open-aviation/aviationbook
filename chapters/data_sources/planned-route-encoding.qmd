@@ -101,6 +101,7 @@ authors:
   box-shadow: none;
   font-weight: 700;
   padding: 0.15rem 0.3rem;
+  border-radius: 3px;
   pointer-events: none;
   white-space: nowrap;
 }
@@ -767,7 +768,7 @@ navigationLoadIndicator = {
 ```{ojs}
 //| echo: false
 //| output: false
-routeLeafletResult = require("leaflet@1.9.4")
+routeMaplibreResult = require("maplibre-gl@5")
   .then((library) => ({ library, error: null }))
   .catch((error) => ({ library: null, error: String(error?.message ?? error) }))
 ```
@@ -1172,7 +1173,7 @@ bookRouteMapResult = (async () => {
 ```{ojs}
 //| echo: false
 //| output: false
-bookRouteLeafletData = {
+bookRouteMapData = {
   const clone = (value) => value == null ? value : JSON.parse(JSON.stringify(value));
   const route = clone(bookRouteMapResult.route);
   const points = clone(bookRouteMapResult.points);
@@ -1216,11 +1217,11 @@ bookRouteLeafletData = {
 ```{ojs}
 //| echo: false
 {
-  const fatalError = routeLeafletResult.error ?? bookRouteMapResult.error;
+  const fatalError = routeMaplibreResult.error ?? bookRouteMapResult.error;
   if (fatalError) {
-    const category = routeLeafletResult.error ? "The map library could not be loaded" : "No route geometry is available";
+    const category = routeMaplibreResult.error ? "The map library could not be loaded" : "No route geometry is available";
     const loadFailure =
-      !!routeLeafletResult.error ||
+      !!routeMaplibreResult.error ||
       !!bookRouteResolverResult.error ||
       bookRouteResolverResult.warnings.length > 0;
     return htl.html`<div class="callout callout-style-default callout-warning"><div class="callout-body-container"><div class="callout-body">
@@ -1228,9 +1229,9 @@ bookRouteLeafletData = {
       ${loadFailure ? htl.html`<p>The first download is the most demanding. Reloading the page often succeeds because completed files can be reused from the browser cache.</p><button type="button" class="btn btn-sm btn-outline-secondary" onclick=${() => location.reload()}>Reload page</button>` : null}
     </div></div></div>`;
   }
-  const routeLeaflet = routeLeafletResult.library;
+  const maplibregl = routeMaplibreResult.library;
   const wrapper = htl.html`<div>
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css">
     ${bookRouteMapResult.warning ? htl.html`<div class="callout callout-style-default callout-warning"><div class="callout-body-container"><div class="callout-body"><p>${bookRouteMapResult.warning}</p></div></div></div>` : null}
     <div class="route-legend">
       <span class="legend-airway">resolved route</span>
@@ -1241,116 +1242,99 @@ bookRouteLeafletData = {
     <div data-route-map style="height:500px;border:1px solid var(--bs-border-color,#dee2e6);border-radius:0.4rem"></div>
   </div>`;
   const container = wrapper.querySelector("[data-route-map]");
+  const routeData = bookRouteMapData.route ?? { type: "FeatureCollection", features: [] };
+  const routeFeatures = routeData.features ?? [];
+
+  // Store the preceding and following route point for each identifier.
+  // These are neighbours, not the point's own coordinates: their projected
+  // vector determines whether the local segment is horizontal or vertical.
+  const neighbours = new Map();
+  for (const feature of routeFeatures) {
+    if (feature?.geometry?.type !== "LineString") continue;
+    const coordinates = feature.geometry.coordinates;
+    const start = coordinates[0], end = coordinates[coordinates.length - 1];
+    const update = (name, role, coordinate) => {
+      if (!name) return;
+      const entry = neighbours.get(name) ?? {};
+      entry[role] = coordinate;
+      neighbours.set(name, entry);
+    };
+    update(feature.properties?.start_name, "next", end);
+    update(feature.properties?.end_name, "prev", start);
+  }
+
+  // Hover text for every route point, computed once from the source data
+  const explicitByName = new Map(
+    (bookRouteMapResult.explicitPoints ?? []).map((point, index) => [point.name, { ...point, index }])
+  );
+  const pointFeatures = (bookRouteMapData.points?.features ?? [])
+    .filter((feature) => feature?.geometry?.type === "Point")
+    .map((feature, id) => {
+      const name = String(feature.properties?.ident ?? feature.properties?.name ?? "UNK");
+      return { ...feature, id, properties: { ...feature.properties, _name: name } };
+    });
+  const hoverContent = (feature) => {
+    const [lng, lat] = feature.geometry.coordinates;
+    const name = feature.properties._name;
+    const title = explicitByName.get(name)?.label ?? name;
+    const kind = String(feature.properties?.kind ?? "").toLowerCase();
+    if (kind === "coords") return htl.html`<span class="route-point-hover-title">${title}</span>`;
+    const longitude = ((lng + 180) % 360 + 360) % 360 - 180;
+    const coordinateText = `${Math.abs(lat).toFixed(4)}° ${lat >= 0 ? "N" : "S"}, ${Math.abs(longitude).toFixed(4)}° ${longitude >= 0 ? "E" : "W"}`;
+    return htl.html`<span class="route-point-hover-content"><strong class="route-point-hover-title">${title}</strong><span class="route-point-hover-coordinates">${coordinateText}</span></span>`;
+  };
+
+  // Labels sit above a point on a horizontal segment and to the right of it
+  // on a vertical one. Web Mercator preserves local angles, so the choice
+  // does not depend on the zoom level.
+  const placementFor = (name, coordinate) => {
+    const project = (c) => maplibregl.MercatorCoordinate.fromLngLat({ lng: c[0], lat: c[1] });
+    const neighbour = neighbours.get(name) ?? {};
+    const origin = project(coordinate);
+    const from = neighbour.prev ? project(neighbour.prev) : origin;
+    const to = neighbour.next ? project(neighbour.next) : origin;
+    const horizontal = Math.abs(to.x - from.x) >= Math.abs(to.y - from.y);
+    return horizontal
+      ? { anchor: "bottom", offset: [0, -7] }
+      : { anchor: "left", offset: [7, 0] };
+  };
+
+  const bounds = new maplibregl.LngLatBounds();
+  for (const feature of routeFeatures) {
+    const geometry = feature?.geometry;
+    if (geometry?.type === "LineString") geometry.coordinates.forEach((c) => bounds.extend(c));
+    if (geometry?.type === "MultiLineString") geometry.coordinates.flat().forEach((c) => bounds.extend(c));
+  }
+
   let map, labelFrame;
   requestAnimationFrame(() => {
     try {
       if (!container.isConnected) return;
-      map = routeLeaflet.map(container, { scrollWheelZoom: false });
-    const style = (feature) => {
-      const type = String(feature?.properties?.segment_type ?? "").toLowerCase();
-      // Direct legs are solid. An unexpanded organised track receives its own
-      // dotted ocean-track style; generic unresolved connections remain red.
-      if (type === "nat") return { color: "#2f5f98", weight: 3, dashArray: "2 6" };
-      if (type === "unresolved") return { color: "#9d3f36", weight: 2, dashArray: "8 6" };
-      if (type === "dct") return { color: "#666", weight: 2.5 };
-      return { color: "#d99b3d", weight: 4 };
-    };
-    const routeLayer = routeLeaflet.geoJSON(bookRouteLeafletData.route, {
-      style,
-      onEachFeature(feature, layer) {
-        const type = String(feature?.properties?.segment_type ?? "").toLowerCase();
-        if (type !== "nat") return;
-        const connector = feature?.properties?.connector ?? feature?.properties?.name ?? "NAT";
-        layer.bindTooltip(`${connector}: daily track geometry unavailable`);
-      }
-    }).addTo(map);
-      // Store the preceding and following route point for each identifier.
-      // These are neighbours, not the point's own coordinates: their projected
-      // vector determines whether the local segment is horizontal or vertical.
-      const neighbours = new Map();
-      const feats = bookRouteLeafletData.route?.features ?? [];
-      for (const feature of feats) {
-        if (feature?.geometry?.type !== "LineString") continue;
-        const coordinates = feature.geometry.coordinates;
-        const startName = feature.properties?.start_name;
-        const endName = feature.properties?.end_name;
-        const start = coordinates[0], end = coordinates[coordinates.length - 1];
-        const update = (name, role, coordinate) => {
-          if (!name) return;
-          const entry = neighbours.get(name) ?? {};
-          entry[role] = coordinate;
-          neighbours.set(name, entry);
-        };
-        update(startName, "next", end);
-        update(endName, "prev", start);
-      }
+      map = new maplibregl.Map({
+        container,
+        style: "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
+        center: [2, 46.5],
+        zoom: 5,
+        scrollZoom: false,
+        attributionControl: { compact: true }
+      });
+      map.addControl(new maplibregl.NavigationControl({ showCompass: false }));
+      if (!bounds.isEmpty()) map.fitBounds(bounds, { padding: 20, maxZoom: 7, animate: false });
 
-      const explicitByName = new Map(
-        (bookRouteMapResult.explicitPoints ?? []).map((point, index) => [
-          point.name,
-          { ...point, index }
-        ])
-      );
-      const pointEntries = [];
-      routeLeaflet.geoJSON(bookRouteLeafletData.points, {
-        pointToLayer(feature, latlng) {
-          const name = String(feature?.properties?.ident ?? feature?.properties?.name ?? "UNK");
-          const explicit = explicitByName.get(name);
-          const kind = String(feature?.properties?.kind ?? "").toLowerCase();
-          const longitude = ((latlng.lng + 180) % 360 + 360) % 360 - 180;
-          const coordinateText = `${Math.abs(latlng.lat).toFixed(4)}° ${latlng.lat >= 0 ? "N" : "S"}, ${Math.abs(longitude).toFixed(4)}° ${longitude >= 0 ? "E" : "W"}`;
-          const title = explicit?.label ?? name;
-          const hoverContent = kind !== "coords"
-            ? htl.html`<span class="route-point-hover-content"><strong class="route-point-hover-title">${title}</strong><span class="route-point-hover-coordinates">${coordinateText}</span></span>`
-            : htl.html`<span class="route-point-hover-title">${title}</span>`;
-          const marker = routeLeaflet.circleMarker(latlng, {
-            radius: 4,
-            weight: 1,
-            color: "#222",
-            fillColor: "#ff8c00",
-            fillOpacity: 0.95
-          }).bindTooltip(hoverContent, {
-            permanent: false,
-            sticky: true,
-            className: "route-point-hover-label",
-            direction: "auto",
-            offset: [8, 8]
-          });
-          pointEntries.push({ name, marker, explicit });
-          return marker;
-        }
-      }).addTo(map);
-
-      const bounds = routeLayer.getBounds();
-      if (bounds.isValid()) map.fitBounds(bounds, { padding: [20, 20], maxZoom: 7 });
-      else map.setView([46.5, 2], 5);
-      routeLeaflet.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-      }).addTo(map);
-
-      let permanentLabels = [];
-      const clearPermanentLabels = () => {
-        for (const label of permanentLabels) map.removeLayer(label);
-        permanentLabels = [];
-      };
-      const placementFor = ({ name, marker }) => {
-        const neighbour = neighbours.get(name) ?? {};
-        const origin = map.latLngToLayerPoint(marker.getLatLng());
-        const project = (coordinate) => map.latLngToLayerPoint([coordinate[1], coordinate[0]]);
-        let from = origin, to = origin;
-        if (neighbour.prev && neighbour.next) {
-          from = project(neighbour.prev);
-          to = project(neighbour.next);
-        } else if (neighbour.next) {
-          to = project(neighbour.next);
-        } else if (neighbour.prev) {
-          from = project(neighbour.prev);
-        }
-        const horizontal = Math.abs(to.x - from.x) >= Math.abs(to.y - from.y);
-        return horizontal
-          ? { direction: "top", offset: [0, -7] }
-          : { direction: "right", offset: [7, 0] };
-      };
+      // One label per explicit point; earlier points in the expression win
+      // when two labels overlap.
+      const labels = pointFeatures
+        .filter((feature) => explicitByName.has(feature.properties._name))
+        .map((feature) => {
+          const explicit = explicitByName.get(feature.properties._name);
+          const { anchor, offset } = placementFor(feature.properties._name, feature.geometry.coordinates);
+          const element = htl.html`<div class="route-point-permanent-label">${explicit.label}</div>`;
+          new maplibregl.Marker({ element, anchor, offset })
+            .setLngLat(feature.geometry.coordinates)
+            .addTo(map);
+          return { element, index: explicit.index };
+        })
+        .sort((a, b) => a.index - b.index);
       const overlaps = (a, b, padding = 4) => !(
         a.right + padding < b.left ||
         a.left - padding > b.right ||
@@ -1358,44 +1342,107 @@ bookRouteLeafletData = {
         a.top - padding > b.bottom
       );
       const refreshPermanentLabels = () => {
-        clearPermanentLabels();
         const accepted = [];
-        const explicitEntries = pointEntries
-          .filter((entry) => entry.explicit)
-          .sort((a, b) => a.explicit.index - b.explicit.index);
-        for (const entry of explicitEntries) {
-          const placement = placementFor(entry);
-          const label = routeLeaflet.tooltip({
-            permanent: true,
-            interactive: false,
-            className: "route-point-permanent-label",
-            direction: placement.direction,
-            offset: placement.offset
-          })
-            .setLatLng(entry.marker.getLatLng())
-            .setContent(entry.explicit.label)
-            .addTo(map);
-          const element = label.getElement();
-          const box = element?.getBoundingClientRect();
-          if (box && accepted.some((other) => overlaps(box, other))) {
-            map.removeLayer(label);
-          } else {
-            if (box) accepted.push(box);
-            permanentLabels.push(label);
-          }
+        for (const { element } of labels) {
+          const box = element.getBoundingClientRect();
+          const hidden = accepted.some((other) => overlaps(box, other));
+          element.style.visibility = hidden ? "hidden" : "visible";
+          if (!hidden) accepted.push(box);
         }
       };
       const schedulePermanentLabels = () => {
         if (labelFrame) cancelAnimationFrame(labelFrame);
         labelFrame = requestAnimationFrame(refreshPermanentLabels);
       };
-      map.on("zoomend resize", schedulePermanentLabels);
+      map.on("zoomend", schedulePermanentLabels);
+      map.on("resize", schedulePermanentLabels);
       schedulePermanentLabels();
+
+      const segmentType = ["downcase", ["to-string", ["get", "segment_type"]]];
+      const lineLayout = { "line-cap": "round", "line-join": "round" };
+      const hoverPopup = new maplibregl.Popup({
+        closeButton: false,
+        closeOnClick: false,
+        className: "route-point-hover-label",
+        offset: 8
+      });
+
+      map.on("load", () => {
+        map.addSource("route", { type: "geojson", data: routeData });
+        map.addSource("route-points", {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: pointFeatures }
+        });
+        // Direct legs are solid. An unexpanded organised track receives its own
+        // dotted ocean-track style; generic unresolved connections remain red.
+        map.addLayer({
+          id: "route-airway",
+          type: "line",
+          source: "route",
+          filter: ["!", ["in", segmentType, ["literal", ["nat", "unresolved", "dct"]]]],
+          layout: lineLayout,
+          paint: { "line-color": "#d99b3d", "line-width": 4 }
+        });
+        map.addLayer({
+          id: "route-dct",
+          type: "line",
+          source: "route",
+          filter: ["==", segmentType, "dct"],
+          layout: lineLayout,
+          paint: { "line-color": "#666", "line-width": 2.5 }
+        });
+        map.addLayer({
+          id: "route-unresolved",
+          type: "line",
+          source: "route",
+          filter: ["==", segmentType, "unresolved"],
+          layout: { "line-join": "round" },
+          paint: { "line-color": "#9d3f36", "line-width": 2, "line-dasharray": [4, 3] }
+        });
+        map.addLayer({
+          id: "route-nat",
+          type: "line",
+          source: "route",
+          filter: ["==", segmentType, "nat"],
+          layout: lineLayout,
+          paint: { "line-color": "#2f5f98", "line-width": 3, "line-dasharray": [0.1, 2] }
+        });
+        map.addLayer({
+          id: "route-points",
+          type: "circle",
+          source: "route-points",
+          paint: {
+            "circle-radius": 4,
+            "circle-color": "#ff8c00",
+            "circle-opacity": 0.95,
+            "circle-stroke-color": "#222",
+            "circle-stroke-width": 1
+          }
+        });
+
+        const showHover = (layer, content) => {
+          map.on("mousemove", layer, (event) => {
+            const feature = event.features?.[0];
+            if (!feature) return;
+            map.getCanvas().style.cursor = "pointer";
+            hoverPopup.setLngLat(event.lngLat).setDOMContent(content(feature)).addTo(map);
+          });
+          map.on("mouseleave", layer, () => {
+            map.getCanvas().style.cursor = "";
+            hoverPopup.remove();
+          });
+        };
+        showHover("route-points", (feature) => hoverContent(pointFeatures[feature.id]));
+        showHover("route-nat", (feature) => {
+          const connector = feature.properties?.connector ?? feature.properties?.name ?? "NAT";
+          return htl.html`<span>${connector}: daily track geometry unavailable</span>`;
+        });
+      });
     } catch (error) {
       map?.remove();
       map = null;
       container.style.height = "auto";
-      container.replaceChildren(htl.html`<div class="callout callout-style-default callout-warning"><div class="callout-body-container"><div class="callout-body"><p><strong>The route was resolved, but Leaflet could not render it.</strong> ${String(error?.message ?? error)}</p></div></div></div>`);
+      container.replaceChildren(htl.html`<div class="callout callout-style-default callout-warning"><div class="callout-body-container"><div class="callout-body"><p><strong>The route was resolved, but MapLibre could not render it.</strong> ${String(error?.message ?? error)}</p></div></div></div>`);
     }
   });
   invalidation.then(() => {
